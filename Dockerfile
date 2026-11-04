@@ -5,7 +5,7 @@
 # container starts in seconds instead of compiling for half an hour. Daemon
 # binaries are still downloaded on first start, from the URL pinned in the
 # coin config of that same commit (plus overrides.json).
-ARG ZEBRA_VERSION=6.4.2
+ARG ZEBRA_VERSION=7.0.0
 
 FROM zfnd/zebra:${ZEBRA_VERSION} AS zebra
 

@@ -87,6 +87,16 @@ B_PID=$(docker exec bb-b pgrep -x blockbook)
 B_ARGS=$(docker exec bb-b bash -c "tr '\0' ' ' < /proc/$B_PID/cmdline")
 [[ "$B_ARGS" == *-workers=1* ]] || { echo "FAILED: B blockbook args: $B_ARGS"; exit 1; }
 docker exec bb-b bash -c "tr '\0' '\n' < /proc/$B_PID/environ | grep -q '^GOMEMLIMIT=[0-9]*MiB$'"
+# A peer far ahead whose downloads are all taken: B's reseed fails and B keeps
+# its chain and index (it used to delete them before the download began).
+docker exec bb-a bash -c 'mkdir -p /root/busy && jq ".height = 100000" /root/snapshot/info.json > /root/busy/info.json'
+docker exec -d -e SNAPSHOT_DIR=/root/busy -e SNAPSHOT_SERVER_PORT=1338 -e SNAPSHOT_MAX_DOWNLOADS=0 bb-a python3 /snapshot_server.py
+wait_for 30 "A: busy peer answers" docker exec bb-b curl -sf -m 5 http://$A_IP:1338/snapshot/info.json
+RESEED=$(docker exec bb-b bash -c ". /run/bb/env.sh; SNAPSHOT_PEERS=$A_IP:1338 FLUX_APP_NAME=smoke /snapshot.sh reseed 2>&1")
+echo "$RESEED"
+grep -q "every peer download failed" <<< "$RESEED" || { echo "FAILED: B did not try the busy peer"; exit 1; }
+wait_for 300 "B: kept its index after a failed reseed" height_is bb-b 150
+[[ "$(cli bb-b getblockcount)" == "150" ]]
 
 # supervisorctl stop returns only once the daemon has exited: bitcoind renames
 # itself b-shutoff while it flushes, and a wait on its name returned too early.

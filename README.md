@@ -20,7 +20,9 @@ wherever the network places it.
   snapshot of its chain data and serves it on container port 1337 to the other instances of the same
   Flux app. A new or far-behind instance seeds from the best peer instead of syncing from block 0.
   Needs port 1337 mapped in the app spec. `PEER_BOOTSTRAP=0` disables seeding,
-  `SNAPSHOT_PEERS="ip:port ..."` seeds from given peers.
+  `SNAPSHOT_PEERS="ip:port ..."` seeds from given peers. A peer serves two downloads at a time
+  and answers the rest busy; an instance replacing its own data deletes it only once a peer is
+  sending, so a busy or unreachable peer leaves it as it was.
 - `heal.sh` runs `reconsiderblock` when the daemon has marked the network's chain invalid and
   stopped on its last good block.
 - Blockbook stops cleanly (`patches/0002`). It closed its ZMQ socket from another thread while a
@@ -49,8 +51,9 @@ wherever the network places it.
   instead of ~1.1 TB plus 886 GB of blocks (2026); as on every other coin without it, a spent
   output gets `spentTxId` only with `?spending=true`. If no peer sends a block, the transaction
   comes from the index: fee and vsize included, scripts and input txids not.
-- Zebra releases stop at an end-of-support height about 16 weeks after release: bump
-  `ZEBRA_VERSION` in time.
+- Zebra releases stop at an end-of-support height, 8 to 16 weeks after release (zebrad
+  panics in `end_of_support.rs` at every start): bump `ZEBRA_VERSION` in time. 7.0.0 (NU7)
+  halts about 56 days after its release, around mid-December 2026.
 
 ### USAGE
 ```

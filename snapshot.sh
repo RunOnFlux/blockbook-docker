@@ -153,16 +153,28 @@ function peers() {
     | sort -n | cut -d' ' -f2-
 }
 
-# $1 = peer ip:port, $2 = path on the peer, $3 = members expected in the tar
+# $1 = peer ip:port, $2 = path on the peer, $3 = command run once the peer is
+# sending (it has sent info.json, the tar's first member), $4... = members
+# expected in the tar. A peer that is busy or gone sends nothing, so local data
+# that $3 makes room by deleting is kept unless the download really started.
 function download() {
-  local peer=$1 path=$2
-  shift 2
-  rm -rf $TMP && mkdir -p $TMP
+  local peer=$1 path=$2 on_start=$3
+  shift 3
+  rm -rf $TMP $TMP.rc && mkdir -p $TMP
   log "bootstrap: downloading http://$peer$path"
-  curl -sf --connect-timeout 15 --speed-limit 51200 --speed-time 600 http://$peer$path | tar -x -C $TMP
-  local rc=("${PIPESTATUS[@]}")
+  ( curl -sf --connect-timeout 15 --speed-limit 51200 --speed-time 600 http://$peer$path | tar -x -C $TMP
+    echo "${PIPESTATUS[@]}" > $TMP.rc ) &
+  local pid=$!
+  if [[ -n "$on_start" ]]; then
+    while kill -0 $pid 2> /dev/null && [[ ! -e $TMP/info.json ]]; do sleep 1; done
+    [[ -e $TMP/info.json ]] && $on_start
+  fi
+  wait $pid
+  local rc=($(cat $TMP.rc 2> /dev/null))
+  rm -f $TMP.rc
   if [[ "${rc[0]}" != "0" || "${rc[1]}" != "0" ]]; then
     log "bootstrap: download from $peer failed (curl ${rc[0]}, tar ${rc[1]})"
+    rm -rf $TMP
     return 1
   fi
   for m in "$@"; do
@@ -170,10 +182,19 @@ function download() {
   done
 }
 
+# Make room for a download that has started (restore's local_* are in scope).
+function clear_index() { rm -rf "${BBDB:?}"/*; local_bb=0; }
+function clear_chain() { rm -rf "${BACKEND:?}"/* "${BBDB:?}"/*; local_backend=0 local_bb=0; }
+
 # $1=1 restores only the index; $2=1 replaces local data even if it is close.
 function restore() {
   local only_blockbook=$1 force=$2
   mkdir -p /run/bb $BACKEND $BBDB
+  # One restore at a time (corruption.sh and the hourly reseed both restore);
+  # whatever is left in $TMP is from one that was killed.
+  exec 9> /run/bb/restore.lock
+  flock 9
+  rm -rf $TMP
   [[ "$only_blockbook" == "1" || "$force" == "1" ]] || trap 'touch /run/bb/bootstrapped' EXIT
   until [[ -f /run/bb/prepared ]]; do sleep 5; done
   if [[ "$PEER_BOOTSTRAP" != "1" || "$DAEMON" != "1" || ( -z "$FLUX_APP_NAME" && -z "$SNAPSHOT_PEERS" ) ]]; then
@@ -206,7 +227,7 @@ function restore() {
     (( tried++ >= 3 )) && break
     if [[ "$only_blockbook" == "1" ]]; then
       (( $(free_bytes) > bb_bytes * 11 / 10 )) || { log "bootstrap: not enough disk for $bb_bytes bytes"; return 0; }
-      download $peer /snapshot-blockbook.tar blockbook-db/CURRENT || continue
+      download $peer /snapshot-blockbook.tar "" blockbook-db/CURRENT || continue
       rm -rf $BBDB && mv $TMP/blockbook-db $BBDB && rm -rf $TMP
       log "bootstrap: index restored from $peer at height $height"
       return 0
@@ -219,16 +240,13 @@ function restore() {
     if [[ "$force" != "1" ]] && (( local_backend * 10 >= backend_bytes * 9 )); then
       log "bootstrap: backend is synced but the index is far behind, taking only the index from $peer"
       (( $(free_bytes) + local_bb > bb_bytes * 11 / 10 )) || { log "bootstrap: not enough disk"; return 0; }
-      rm -rf "${BBDB:?}"/*
-      download $peer /snapshot-blockbook.tar blockbook-db/CURRENT || continue
+      download $peer /snapshot-blockbook.tar clear_index blockbook-db/CURRENT || continue
       rm -rf $BBDB && mv $TMP/blockbook-db $BBDB && rm -rf $TMP
       log "bootstrap: index restored from $peer at height $height"
       return 0
     fi
     (( $(free_bytes) + local_backend + local_bb > total * 11 / 10 )) || { log "bootstrap: not enough disk for $total bytes"; return 0; }
-    rm -rf "${BACKEND:?}"/* $BBDB/*
-    local_backend=0 local_bb=0
-    download $peer /snapshot.tar backend blockbook-db/CURRENT || continue
+    download $peer /snapshot.tar clear_chain backend blockbook-db/CURRENT || continue
     # Only the chain data is replaced; configs, wallet and logs stay.
     cp -al $TMP/backend/. $BACKEND/ && rm -rf $BBDB && mv $TMP/blockbook-db $BBDB && rm -rf $TMP
     echo -e "Bootstrap [LOCKED] from peer $peer" > /root/BOOTSTRAP_LOCKED

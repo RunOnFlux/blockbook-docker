@@ -19,7 +19,7 @@ import threading
 import time
 import urllib.request
 
-SNAP = '/root/snapshot'
+SNAP = os.environ.get('SNAPSHOT_DIR', '/root/snapshot')
 APP = os.environ.get('FLUX_APP_NAME', '')
 PORT = int(os.environ.get('SNAPSHOT_SERVER_PORT', '1337'))
 PUBLIC = os.environ.get('SNAPSHOT_PUBLIC') == '1'
