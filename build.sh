@@ -40,6 +40,17 @@ if [[ "$DAEMON_CONFIG" == "AUTO" && -f $PKG/server.conf && ! -f /root/$CONFIG_DI
   echo -e "| Installing $CONFIG_FILE.conf"
   cp $PKG/server.conf /root/$CONFIG_DIR/$CONFIG_FILE.conf
   touch /root/$CONFIG_DIR/.conf_fresh
+  # The template's dbcache=1000 and maxmempool=2000 (MB) are for a dedicated
+  # server: in a 4 GB app viacoind grew past the limit and was killed every
+  # hour or two, losing the cache it had not flushed. At most 1/8 of the
+  # container's memory each.
+  MEM_MAX=$(cat /sys/fs/cgroup/memory.max 2>/dev/null)
+  if [[ "$MEM_MAX" =~ ^[0-9]+$ ]]; then
+    CACHE_MB=$(( MEM_MAX / 8 / 1048576 ))
+    (( CACHE_MB < 300 )) && CACHE_MB=300
+    awk -F= -v OFS== -v cap=$CACHE_MB '($1 == "dbcache" || $1 == "maxmempool") && $2 > cap { $2 = cap } 1' \
+      /root/$CONFIG_DIR/$CONFIG_FILE.conf > /tmp/conf && mv /tmp/conf /root/$CONFIG_DIR/$CONFIG_FILE.conf
+  fi
 fi
 echo "$IMAGE_VERSION" > /root/.image_version
 

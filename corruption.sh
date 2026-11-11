@@ -10,7 +10,9 @@ CF_LOGS=/root/corrupion_events.log
 # The "does not match" errors: an index built for another coin or with other
 # settings (a testnet3 index after the switch to testnet4, a full node's index
 # under PRUNE_BACKEND or the other way round), which blockbook refuses to open.
-BLOCKBOOK_PATTERNS='rocksDB: Corruption|SST file is ahead of WALs|Coins do not match|ExtendedIndex setting does not match|PrunedBackend setting does not match|does not match the required version|BlockGolombFilterP does not match|BlockFilterScripts does not match|BlockFilterUseZeroedKey does not match'
+# RocksDB reports corruption as "Corruption: <what>", prefixed with whatever
+# call hit it ("rocksDB: ", "storeInternalStateLoop ", ...).
+BLOCKBOOK_PATTERNS='Corruption: |SST file is ahead of WALs|Coins do not match|ExtendedIndex setting does not match|PrunedBackend setting does not match|does not match the required version|BlockGolombFilterP does not match|BlockFilterScripts does not match|BlockFilterUseZeroedKey does not match'
 # An index that can only be rebuilt: a first (bulk) sync that was killed, most
 # often out of memory, leaves it marked inconsistent, and an index ahead of a
 # chain it has no undo data for cannot disconnect its blocks.
@@ -22,6 +24,7 @@ echo -e "------------------------------------------ [$(date '+%Y-%m-%d %H:%M:%S'
 
 if [[ -f /root/blockbook.log ]] && tail -n 5000 /root/blockbook.log | grep -aqE "$BLOCKBOOK_PATTERNS|$INDEX_PATTERNS"; then
   echo "[$(date "+%d/%m/%y %H:%M:%S %Z %z")] - BlockBook Corruption detected" >> $CF_LOGS
+  tail -n 5000 /root/blockbook.log | grep -aE "$BLOCKBOOK_PATTERNS|$INDEX_PATTERNS" | tail -n 3 >> $CF_LOGS
   echo -e "| RocksDB corruption, cleaning the blockbook database"
   if tail -n 5000 /root/blockbook.log | grep -aq "database is in inconsistent state"; then
     # It would be killed at the same point again: blockbook.sh syncs with one
@@ -49,6 +52,7 @@ fi
 DEBUG_LOG=/root/$CONFIG_DIR/backend/debug.log
 if [[ "$DAEMON" == "1" && -f $DEBUG_LOG ]] && tail -n 5000 $DEBUG_LOG | grep -aqE "$BACKEND_PATTERNS"; then
   echo "[$(date "+%d/%m/%y %H:%M:%S %Z %z")] - Backend Corruption detected" >> $CF_LOGS
+  tail -n 5000 $DEBUG_LOG | grep -aE "$BACKEND_PATTERNS" | tail -n 3 >> $CF_LOGS
   echo -e "| Backend database corruption, starting over from a peer snapshot or block 0"
   supervisorctl stop blockbook daemon > /dev/null 2>&1
   # The index cannot be kept: it would be ahead of the emptied backend.

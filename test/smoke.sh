@@ -87,6 +87,9 @@ B_PID=$(docker exec bb-b pgrep -x blockbook)
 B_ARGS=$(docker exec bb-b bash -c "tr '\0' ' ' < /proc/$B_PID/cmdline")
 [[ "$B_ARGS" == *-workers=1* ]] || { echo "FAILED: B blockbook args: $B_ARGS"; exit 1; }
 docker exec bb-b bash -c "tr '\0' '\n' < /proc/$B_PID/environ | grep -q '^GOMEMLIMIT=[0-9]*MiB$'"
+# 4 GB: the template's dbcache=1000 and maxmempool=2000 are capped at 512.
+docker exec bb-b grep -q '^dbcache=512$' $CONF
+docker exec bb-b grep -q '^maxmempool=512$' $CONF
 # A peer far ahead whose downloads are all taken: B's reseed fails and B keeps
 # its chain and index (it used to delete them before the download began).
 docker exec bb-a bash -c 'mkdir -p /root/busy && jq ".height = 100000" /root/snapshot/info.json > /root/busy/info.json'

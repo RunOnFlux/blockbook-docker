@@ -50,6 +50,14 @@ function link_tree() {
       *.ldb|*.sst|*.blob|blk*.dat|rev*.dat) ln "$src/$f" "$dst/$f" || return 1 ;;
       *) cp -p "$src/$f" "$dst/$f" || return 1 ;;
     esac
+  done || return 1
+  # Litecoin keeps its MWEB state (leaf000923.dat, O000923.dat, numbered with
+  # the chainstate) at the top of the datadir. A snapshot without it restored
+  # a node that failed on its last MWEB blocks (MMR_MISMATCH), called its block
+  # database corrupted and was wiped and restored again every few hours.
+  [[ "$top" == "1" ]] && return 0
+  (cd "$src" && find . -maxdepth 1 -type f \( -name 'leaf[0-9]*.dat' -o -name '[A-Z][0-9]*.dat' \)) | while read -r f; do
+    cp -p "$src/$f" "$dst/$f" || return 1
   done
 }
 
@@ -81,7 +89,9 @@ function create() {
   if ls /run/bb/serving.* > /dev/null 2>&1; then
     return 0
   fi
-  if [[ -f $SNAP/info.json ]]; then
+  # A Litecoin snapshot from before link_tree took the MWEB files cannot be
+  # restored: it is replaced as soon as nobody is downloading it.
+  if [[ -f $SNAP/info.json ]] && ! { ls $BACKEND/leaf*.dat && ! ls $SNAP/backend/leaf*.dat; } > /dev/null 2>&1; then
     local created=$(jq -r .created $SNAP/info.json)
     local jitter=$(( $(cksum <<< "$FLUX_NODE_HOST_IP" | cut -d' ' -f1) % 7200 ))
     (( $(date +%s) - created < INTERVAL + jitter )) && return 0
