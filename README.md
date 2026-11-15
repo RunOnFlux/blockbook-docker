@@ -21,8 +21,10 @@ wherever the network places it.
   Flux app. A new or far-behind instance seeds from the best peer instead of syncing from block 0.
   Needs port 1337 mapped in the app spec. `PEER_BOOTSTRAP=0` disables seeding,
   `SNAPSHOT_PEERS="ip:port ..."` seeds from given peers. A peer serves two downloads at a time
-  and answers the rest busy; an instance replacing its own data deletes it only once a peer is
-  sending, so a busy or unreachable peer leaves it as it was.
+  and answers the rest busy. A download that breaks off continues from the file it was writing.
+  An instance keeps its own data until the download is complete, unless the disk cannot hold
+  both; then it deletes it only once a peer is sending, so a busy or unreachable peer leaves it
+  as it was.
 - `heal.sh` runs `reconsiderblock` when the daemon has marked the network's chain invalid and
   stopped on its last good block.
 - Blockbook stops cleanly (`patches/0002`). It closed its ZMQ socket from another thread while a

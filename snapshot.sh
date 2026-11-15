@@ -147,8 +147,9 @@ function peers() {
   else
     spec=$(curl -sf -m 20 $API/apps/appspecifications/$FLUX_APP_NAME) || return 1
     port=${SNAPSHOT_PORT:-$(jq -r '(.data.compose // [.data]) | map(select(((.containerPorts // []) | map(tostring) | index("1337")) != null))
-        | .[0] | .ports[((.containerPorts | map(tostring) | index("1337")))] // empty' <<< "$spec")}
-    [[ -n "$port" ]] || { log "bootstrap: the app spec maps no port to 1337, no peer snapshots"; return 2; }
+        | .[0] // empty | .ports[((.containerPorts | map(tostring) | index("1337")))] // empty' <<< "$spec")}
+    # stderr: what this prints is the list of peers
+    [[ -n "$port" ]] || { log "bootstrap: the app spec maps no port to 1337, no peer snapshots" >&2; return 2; }
     endpoints=$(curl -sf -m 20 $API/apps/location/$FLUX_APP_NAME | jq -r '.data[].ip' | cut -d: -f1 | sort -u \
       | grep -vxF "$FLUX_NODE_HOST_IP" | sed "s/\$/:$port/")
   fi
@@ -167,26 +168,49 @@ function peers() {
 # sending (it has sent info.json, the tar's first member), $4... = members
 # expected in the tar. A peer that is busy or gone sends nothing, so local data
 # that $3 makes room by deleting is kept unless the download really started.
+#
+# A download that breaks off continues from the member it was writing: a peer
+# whose router dropped every connection once an hour sent the first 12 minutes
+# of a 313 GB snapshot to the same two instances over and over, and they held
+# both of its slots. It gives up after 3 tries in a row that get nowhere.
 function download() {
   local peer=$1 path=$2 on_start=$3
   shift 3
   rm -rf $TMP $TMP.rc && mkdir -p $TMP
   log "bootstrap: downloading http://$peer$path"
-  ( curl -sf --connect-timeout 15 --speed-limit 51200 --speed-time 600 http://$peer$path | tar -x -C $TMP
-    echo "${PIPESTATUS[@]}" > $TMP.rc ) &
-  local pid=$!
-  if [[ -n "$on_start" ]]; then
-    while kill -0 $pid 2> /dev/null && [[ ! -e $TMP/info.json ]]; do sleep 1; done
-    [[ -e $TMP/info.json ]] && $on_start
-  fi
-  wait $pid
-  local rc=($(cat $TMP.rc 2> /dev/null))
-  rm -f $TMP.rc
-  if [[ "${rc[0]}" != "0" || "${rc[1]}" != "0" ]]; then
-    log "bootstrap: download from $peer failed (curl ${rc[0]}, tar ${rc[1]})"
-    rm -rf $TMP
-    return 1
-  fi
+  local offset=0 query="" stalls=0 rc last
+  while true; do
+    ( curl -sf --connect-timeout 15 --speed-limit 51200 --speed-time 600 "http://$peer$path$query" | tar -xv -R -C $TMP > $TMP.blocks
+      echo "${PIPESTATUS[@]}" > $TMP.rc ) &
+    local pid=$!
+    if [[ -n "$on_start" ]]; then
+      while kill -0 $pid 2> /dev/null && [[ ! -e $TMP/info.json ]]; do sleep 1; done
+      [[ -e $TMP/info.json ]] && $on_start && on_start=""
+    fi
+    wait $pid
+    rc=($(cat $TMP.rc 2> /dev/null))
+    rm -f $TMP.rc
+    # Done when tar read the end of the archive. tar stops there, so curl may
+    # still fail writing the padding after it (23) once a try started mid-record.
+    [[ "${rc[1]}" == "0" ]] && grep -q '^block [0-9]*: \*\* Block of NULs \*\*' $TMP.blocks && break
+    # tar -R prints "block N: path" for each member, N being the block after its
+    # header; the last one may be cut short, so the next try sends it again.
+    last=$(awk '/^block [0-9]+: / && !/: \*\*/ { n = $2 + 0 } END { print n + 0 }' $TMP.blocks)
+    if (( last > 1 )); then
+      offset=$(( offset + (last - 1) * 512 )) stalls=0
+    fi
+    # A peer that sent nothing (busy, gone) is left for the next one at once; a
+    # peer without resume support answers 404 to the query, 3 times.
+    if [[ ! -f $TMP/info.json ]] || (( last <= 1 && ++stalls >= 3 )); then
+      log "bootstrap: download from $peer failed (curl ${rc[0]}, tar ${rc[1]})"
+      rm -rf $TMP $TMP.blocks
+      return 1
+    fi
+    query="?from=$offset&created=$(jq -r .created $TMP/info.json)"
+    log "bootstrap: download from $peer broke off (curl ${rc[0]}, tar ${rc[1]}), continuing at byte $offset"
+    sleep 30
+  done
+  rm -f $TMP.blocks
   for m in "$@"; do
     [[ -e $TMP/$m ]] || { log "bootstrap: $peer sent no $m"; return 1; }
   done
@@ -247,17 +271,24 @@ function restore() {
       log "bootstrap: local data ($local_backend + $local_bb bytes) is close to $peer's snapshot, keeping it"
       return 0
     fi
+    # Local data is deleted when the download starts only if the disk cannot
+    # hold both: a reseed that broke off had cost a ZEC instance an index of
+    # 2.67M blocks it was still adding to.
+    local make_room=""
     if [[ "$force" != "1" ]] && (( local_backend * 10 >= backend_bytes * 9 )); then
       log "bootstrap: backend is synced but the index is far behind, taking only the index from $peer"
       (( $(free_bytes) + local_bb > bb_bytes * 11 / 10 )) || { log "bootstrap: not enough disk"; return 0; }
-      download $peer /snapshot-blockbook.tar clear_index blockbook-db/CURRENT || continue
+      (( $(free_bytes) > bb_bytes * 11 / 10 )) || make_room=clear_index
+      download $peer /snapshot-blockbook.tar "$make_room" blockbook-db/CURRENT || continue
       rm -rf $BBDB && mv $TMP/blockbook-db $BBDB && rm -rf $TMP
       log "bootstrap: index restored from $peer at height $height"
       return 0
     fi
     (( $(free_bytes) + local_backend + local_bb > total * 11 / 10 )) || { log "bootstrap: not enough disk for $total bytes"; return 0; }
-    download $peer /snapshot.tar clear_chain backend blockbook-db/CURRENT || continue
+    (( $(free_bytes) > total * 11 / 10 )) || make_room=clear_chain
+    download $peer /snapshot.tar "$make_room" backend blockbook-db/CURRENT || continue
     # Only the chain data is replaced; configs, wallet and logs stay.
+    clear_chain
     cp -al $TMP/backend/. $BACKEND/ && rm -rf $BBDB && mv $TMP/blockbook-db $BBDB && rm -rf $TMP
     echo -e "Bootstrap [LOCKED] from peer $peer" > /root/BOOTSTRAP_LOCKED
     log "bootstrap: restored from $peer at height $height"

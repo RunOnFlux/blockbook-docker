@@ -100,6 +100,13 @@ echo "$RESEED"
 grep -q "every peer download failed" <<< "$RESEED" || { echo "FAILED: B did not try the busy peer"; exit 1; }
 wait_for 300 "B: kept its index after a failed reseed" height_is bb-b 150
 [[ "$(cli bb-b getblockcount)" == "150" ]]
+# A download that broke off continues: the stream from a byte on is the tail of
+# the whole one, unless the snapshot was replaced in between.
+CREATED=$(docker exec bb-a jq -r .created /root/snapshot/info.json)
+docker exec bb-b bash -c "cmp <(curl -sf http://$A_IP:1337/snapshot.tar | tail -c +10241) \
+  <(curl -sf 'http://$A_IP:1337/snapshot.tar?from=10240&created=$CREATED')" \
+  || { echo "FAILED: a continued download differs from the whole one"; exit 1; }
+[[ "$(docker exec bb-b curl -s -o /dev/null -w '%{http_code}' "http://$A_IP:1337/snapshot.tar?from=10240&created=1")" == "409" ]]
 
 # supervisorctl stop returns only once the daemon has exited: bitcoind renames
 # itself b-shutoff while it flushes, and a wait on its name returned too early.

@@ -5,6 +5,11 @@ GET /snapshot/info.json      what the snapshot holds, for anyone
 GET /snapshot.tar            backend + blockbook-db, streamed as a tar
 GET /snapshot-blockbook.tar  blockbook-db only
 
+?from=<byte>&created=<info.json created> continues a download that broke off:
+the tar is built the same way every time (sorted by name), so the stream from
+that byte on is what the first one would have sent, as long as the snapshot is
+the same one (409 if it was replaced).
+
 The tar downloads are only for addresses that run the same Flux app (they are
 tens to hundreds of GB of the node operator's bandwidth), and only a couple
 at a time.
@@ -17,6 +22,7 @@ import socketserver
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 
 SNAP = os.environ.get('SNAPSHOT_DIR', '/root/snapshot')
@@ -44,12 +50,14 @@ def app_ips():
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == '/snapshot/info.json':
+        url = urllib.parse.urlsplit(self.path)
+        query = urllib.parse.parse_qs(url.query)
+        if url.path == '/snapshot/info.json':
             return self.send_file(os.path.join(SNAP, 'info.json'))
-        if self.path == '/snapshot.tar':
-            return self.send_tar(['info.json', 'backend', 'blockbook-db'])
-        if self.path == '/snapshot-blockbook.tar':
-            return self.send_tar(['info.json', 'blockbook-db'])
+        if url.path == '/snapshot.tar':
+            return self.send_tar(['info.json', 'backend', 'blockbook-db'], query)
+        if url.path == '/snapshot-blockbook.tar':
+            return self.send_tar(['info.json', 'blockbook-db'], query)
         self.send_error(404)
 
     def send_file(self, path):
@@ -64,12 +72,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_tar(self, members):
+    def send_tar(self, members, query):
         client = self.client_address[0]
         if not PUBLIC and client not in app_ips():
             return self.send_error(403, f'{client} does not run {APP}')
-        if not os.path.exists(os.path.join(SNAP, 'info.json')):
+        try:
+            with open(os.path.join(SNAP, 'info.json')) as f:
+                created = str(json.load(f)['created'])
+            start = int(query.get('from', ['0'])[0])
+        except (OSError, ValueError, KeyError):
             return self.send_error(404, 'no snapshot')
+        if start and query.get('created', [''])[0] != created:
+            return self.send_error(409, 'the snapshot was replaced, start over')
         if not slots.acquire(blocking=False):
             return self.send_error(503, 'busy, try another peer')
         # snapshot.sh create does not replace a snapshot while this exists.
@@ -81,8 +95,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/x-tar')
             self.end_headers()
-            tar = subprocess.Popen(['tar', '-C', SNAP, '-cf', '-', *members],
+            tar = subprocess.Popen(['tar', '-C', SNAP, '--sort=name', '-cf', '-', *members],
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            while start > 0:
+                skipped = len(tar.stdout.read(min(start, 1 << 20)))
+                if not skipped:
+                    break
+                start -= skipped
             shutil.copyfileobj(tar.stdout, self.wfile, 1 << 20)
             tar.wait()
             print(f'{client} finished {self.path}', flush=True)
